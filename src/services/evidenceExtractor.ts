@@ -314,6 +314,65 @@ export class EvidenceExtractor {
   }
 
   /**
+   * 为纯英文或缺失中文描述的仓库合成自然、结构化的中文核心用途摘要
+   */
+  public static synthesizeChinesePurpose(repo: Repository, domainProbe?: DomainProbeResult): string {
+    const rawDesc = (repo.description || '').trim();
+    if (rawDesc && rawDesc !== '暂无描述' && /[\u4e00-\u9fa5]/.test(rawDesc)) {
+      return rawDesc;
+    }
+
+    const probe = domainProbe ?? this.probeDomainVertical(repo, rawDesc, '');
+    const domain = probe.domain || '通用';
+    const lang = repo.language && repo.language !== 'Unknown' ? repo.language : '开源';
+    const topics = Array.isArray(repo.topics) ? repo.topics : [];
+    const corpus = `${repo.name} ${rawDesc} ${topics.join(' ')}`.toLowerCase();
+
+    const keywordRules: [RegExp, string][] = [
+      [/\b(panels?|econometrics?|fixed[- ]effects?|linearmodels|statsmodels|pyfixest|feols|gmm|2sls|spatial)\b/i, '面板数据与计量回归建模'],
+      [/\b(causal|causality|did|difference-in-differences|rdd|regression discontinuity|synthetic control|instrumental variables?|double machine learning|dowhy|econml|causalml)\b/i, '因果推断与政策效应评估'],
+      [/\b(backtests?|backtesting|trad(e|ing)|quant|quantitative|algo|algorithmic|ctp|vnpy|freqtrade|zipline|strateg(y|ies))\b/i, '量化交易与策略回测'],
+      [/\b(portfolios?|risk|sharpe|cvar|markowitz|risk[- ]parity|allocation|drawdown)\b/i, '投资组合优化与风险管理'],
+      [/\b(pdf|markdown|ocr|pymupdf|pdfplumber|marker|nougat|mineru|document extraction|table extraction)\b/i, 'PDF文档解析与结构化提取'],
+      [/\b(whisper|subtitles?|srt|asr|transcription|speech-to-text|speech recognition)\b/i, '语音识别与自动字幕生成'],
+      [/\b(tts|voices?|text-to-speech|speech synthesis|voice cloning|cosyvoice|chattts|bark|f5-tts)\b/i, 'AI语音合成与配音'],
+      [/\b(animations?|manim|3blue1brown|3b1b|motion graphics|cairo)\b/i, '数学与技术可视化动画'],
+      [/\b(latex|bibtex|typst|citations?|bibliography|stargazer|typesetting)\b/i, '学术排版与文献引用管理'],
+      [/\b(graphs?|plots?|plotting|charts?|visualizations?|matplotlib|seaborn|plotly|bokeh)\b/i, '科研可视化与图表绘制'],
+      [/\b(macro|macroeconomic|fred|world[- ]bank|financial data|market data|akshare|yfinance|sec|edgar|financial reports?)\b/i, '宏观金融数据获取与财报分析'],
+      [/\b(asset pricing|factors?|alpha|fama|time[- ]series|forecast(ing)?|garch|arima|volatility)\b/i, '资产定价、多因子与时间序列建模'],
+      [/\b(orderbook|order book|high[- ]frequency|hft|tick|exchanges?|brokers?|ccxt)\b/i, '高频行情接入与订单簿处理'],
+      [/\b(vocals?|demucs|audio separation|stem|denoising|audio processing|librosa)\b/i, '音频处理与人声伴奏分离'],
+      [/\b(diffusion|stable diffusion|comfyui|image generation|flux|controlnet|inpainting|upscal(e|ing))\b/i, 'AI图像生成与视觉创作'],
+      [/\b(videos?|ffmpeg|moviepy|video editing|transcod(e|ing)|lip[- ]sync)\b/i, '音视频剪辑与自动化渲染处理'],
+      [/\b(arxiv|papers?|literature|scholar|academic|knowledge graph|bibliometrics?|rag)\b/i, '学术文献检索与知识图谱分析'],
+      [/\b(reproduc(e|ible|tion)|replicat(e|ion)|jupyter|notebooks?|quarto)\b/i, '可复现科研脚本与交互式分析'],
+    ];
+
+    const matchedSummaries: string[] = [];
+    for (const [pattern, summary] of keywordRules) {
+      if (pattern.test(corpus) && !matchedSummaries.includes(summary)) {
+        matchedSummaries.push(summary);
+        if (matchedSummaries.length >= 2) break;
+      }
+    }
+
+    let cnSummary = '';
+    if (matchedSummaries.length > 0) {
+      cnSummary = matchedSummaries.join('、');
+    } else if (topics.length > 0) {
+      const domainLabel = domain === '通用' ? '开源研发' : domain;
+      cnSummary = `面向${domainLabel}领域的实用工具库（主题: ${topics.slice(0, 3).join(' / ')}）`;
+    } else {
+      const domainLabel = domain === '通用' ? '多场景软件研发' : domain;
+      cnSummary = `面向${domainLabel}的${lang}开源工具与功能库`;
+    }
+
+    const displayOrigDesc = rawDesc && rawDesc !== '暂无描述' ? rawDesc : repo.name;
+    return `【${domain} · ${lang}开源库】${cnSummary}（原描述: ${displayOrigDesc}）`;
+  }
+
+  /**
    * 从原始 README 文本、依赖清单、目录树与 Issue 中提炼完整客观证据
    */
   public static extractFromReadme(
@@ -411,12 +470,28 @@ export class EvidenceExtractor {
       }
     }
 
+    const domain_probe = this.probeDomainVertical(repo, raw, dependencyText, filePaths);
+
     // 6. 提炼中文一句话用途与适用场景
-    let chinese_purpose = repo.description || `${repo.name} 开源项目`;
-    if (chinese_purpose.length < 20 && raw) {
-      const paragraphs = raw.split(/\n\n+/).map(p => p.trim()).filter(p => p && !p.startsWith('#') && !p.startsWith('[!'));
-      if (paragraphs.length > 0) {
-        chinese_purpose = paragraphs[0].replace(/[#*`]/g, '').slice(0, 160);
+    const rawDesc = (repo.description || '').trim();
+    let chinese_purpose = rawDesc;
+    if (!chinese_purpose || chinese_purpose === '暂无描述' || !/[\u4e00-\u9fa5]/.test(chinese_purpose)) {
+      if ((!chinese_purpose || chinese_purpose === '暂无描述' || chinese_purpose.length < 20) && raw) {
+        const paragraphs = raw
+          .split(/\n\n+/)
+          .map(p => p.trim())
+          .filter(p => p && !p.startsWith('#') && !p.startsWith('[!') && !p.startsWith('<'));
+        if (paragraphs.length > 0) {
+          const candidate = paragraphs[0].replace(/[#*`]/g, '').trim().slice(0, 160);
+          if (candidate && !/^(pip install|npm install|cargo |brew install)/i.test(candidate)) {
+            chinese_purpose = candidate;
+          }
+        }
+      }
+      if (!chinese_purpose || chinese_purpose === '暂无描述' || !/[\u4e00-\u9fa5]/.test(chinese_purpose)) {
+        const synthRepo =
+          chinese_purpose && chinese_purpose !== '暂无描述' ? { ...repo, description: chinese_purpose } : repo;
+        chinese_purpose = this.synthesizeChinesePurpose(synthRepo, domain_probe);
       }
     }
 
@@ -457,8 +532,6 @@ export class EvidenceExtractor {
     if (issue_pain_points && issue_pain_points.length > 0) {
       unsatisfied.push(`检测到 ${issue_pain_points.length} 条社区踩坑 Issue (${issue_pain_points.map(p => p.category).join('/')})`);
     }
-
-    const domain_probe = this.probeDomainVertical(repo, raw, dependencyText, filePaths);
 
     const analysis: EvidenceAnalysis = {
       repo_github_id: repo.github_id,

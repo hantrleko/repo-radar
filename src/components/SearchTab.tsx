@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Search,
   CheckCircle2,
@@ -17,6 +17,8 @@ import {
   Copy,
   BrainCircuit,
   ShieldAlert,
+  RotateCcw,
+  Loader2,
 } from 'lucide-react';
 import { ParsedQuery, SearchResultItem, Repository, EvidenceAnalysis } from '../types';
 import { parseNaturalLanguageQuery, buildRelationQueries, scoreAndTriage } from '../services/queryService';
@@ -30,6 +32,100 @@ interface SearchTabProps {
   onAddToCompare: (repo: Repository, analysis: EvidenceAnalysis) => void;
   compareList: { repo: Repository; analysis: EvidenceAnalysis }[];
   onOpenComposer: (repo: Repository, analysis: EvidenceAnalysis) => void;
+}
+
+type ResultGroups = {
+  '较完整方案': SearchResultItem[];
+  '可组合模块': SearchResultItem[];
+  '部分满足需求': SearchResultItem[];
+};
+
+const FOLLOW_UP_OPTIONS = [
+  {
+    id: 'lightweight',
+    label: '🪶 更轻量少依赖',
+    title: '保留外部依赖 <= 3 项或无需 GPU 的候选',
+  },
+  {
+    id: 'no_paid_api',
+    label: '🚫 不要付费数据源/API',
+    title: '过滤掉包含付费/密钥条件或付费数据源的候选',
+  },
+  {
+    id: 'windows_only',
+    label: '🪟 仅看明确支持 Windows',
+    title: '仅保留明确声明支持 Windows 的候选',
+  },
+  {
+    id: 'has_replication',
+    label: '📄 含复现脚本/Notebook',
+    title: '仅保留包含 Notebook、复现脚本或示例的候选',
+  },
+] as const;
+
+const FOLLOW_UP_PREDICATES: Record<string, (item: SearchResultItem) => boolean> = {
+  lightweight: ({ analysis: a }) =>
+    (a.external_dependencies?.length || 0) <= 3 || a.gpu_requirement === '无需',
+  no_paid_api: ({ analysis: a }) =>
+    !(
+      (a.unsatisfied_conditions || []).some(c => c.includes('付费') || c.includes('密钥')) ||
+      (a.domain_probe?.data_source_type?.includes('付费') ?? false)
+    ),
+  windows_only: ({ analysis: a }) => a.os_compatibility?.Windows === '支持',
+  has_replication: ({ repository: r, analysis: a }) =>
+    Boolean(
+      a.tree_insight?.has_notebooks ||
+        a.tree_insight?.has_replication_scripts ||
+        a.tree_insight?.has_examples ||
+        /notebook|ipynb|replicate|reproduc|example|demo|复现/i.test(
+          `${r.description || ''} ${a.chinese_purpose || ''} ${(r.topics || []).join(' ')}`
+        )
+    ),
+};
+
+export function applyFollowUpFilters(
+  items: SearchResultItem[],
+  activeFollowUps: string[]
+): SearchResultItem[] {
+  if (activeFollowUps.length === 0) return items;
+  return items.filter(item =>
+    activeFollowUps.every(key => {
+      const predicate = FOLLOW_UP_PREDICATES[key];
+      return predicate ? predicate(item) : true;
+    })
+  );
+}
+
+function dedupeCandidates(
+  candidates: { repo: Repository; analysis: EvidenceAnalysis }[],
+  excludeFullName?: string
+): { repo: Repository; analysis: EvidenceAnalysis }[] {
+  const excluded = excludeFullName?.toLowerCase();
+  const uniqueMap = new Map<string, { repo: Repository; analysis: EvidenceAnalysis }>();
+  for (const c of candidates) {
+    const key = c.repo.full_name.toLowerCase();
+    if (excluded && key === excluded) continue;
+    if (!uniqueMap.has(key)) {
+      uniqueMap.set(key, c);
+    }
+  }
+  return Array.from(uniqueMap.values());
+}
+
+function mergeInspectedCandidates(
+  baseList: { repo: Repository; analysis: EvidenceAnalysis }[],
+  inspectedItems: { repo: Repository; analysis: EvidenceAnalysis }[]
+): { repo: Repository; analysis: EvidenceAnalysis }[] {
+  const inspectedMap = new Map(
+    inspectedItems.map(item => [item.repo.full_name.toLowerCase(), item])
+  );
+  return baseList.map(candidate => {
+    const updated = inspectedMap.get(candidate.repo.full_name.toLowerCase());
+    if (!updated) return candidate;
+    // 若用户已在后台任务完成前手动深挖过该项，保留已深挖的完整结果
+    if (candidate.analysis.is_deep_inspected) return candidate;
+    return updated;
+  });
 }
 
 function enrichSeedCandidates(): { repo: Repository; analysis: EvidenceAnalysis }[] {
@@ -72,16 +168,15 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
   const [repoUrlInput, setRepoUrlInput] = useState('https://github.com/bashtage/linearmodels');
   const [relationMode, setRelationMode] = useState<'alternative' | 'lightweight' | 'complementary'>('alternative');
 
+  const [initialParsed, setInitialParsed] = useState<ParsedQuery | null>(() =>
+    parseNaturalLanguageQuery(sampleQueries[0])
+  );
   const [parsed, setParsed] = useState<ParsedQuery | null>(() => parseNaturalLanguageQuery(sampleQueries[0]));
   const [candidatesList, setCandidatesList] = useState<{ repo: Repository; analysis: EvidenceAnalysis }[]>(() =>
     enrichSeedCandidates()
   );
 
-  const [results, setResults] = useState<{
-    '较完整方案': SearchResultItem[];
-    '可组合模块': SearchResultItem[];
-    '部分满足需求': SearchResultItem[];
-  } | null>(() => {
+  const [results, setResults] = useState<ResultGroups | null>(() => {
     const p = parseNaturalLanguageQuery(sampleQueries[0]);
     return scoreAndTriage(enrichSeedCandidates(), p);
   });
@@ -89,43 +184,74 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
   const [isSearching, setIsSearching] = useState(false);
   const [isDeepInspecting, setIsDeepInspecting] = useState(false);
   const [inspectProgress, setInspectProgress] = useState<{ current: number; total: number } | null>(null);
+  const [autoInspectStatus, setAutoInspectStatus] = useState<'idle' | 'running' | 'done'>('idle');
+  const [autoInspectCount, setAutoInspectCount] = useState(0);
+  const [activeFollowUps, setActiveFollowUps] = useState<string[]>([]);
   const [activeResultGroup, setActiveResultGroup] = useState<'较完整方案' | '可组合模块' | '部分满足需求'>('较完整方案');
   const [statusMessage, setStatusMessage] = useState('');
   const [relationDesc, setRelationDesc] = useState('');
 
-  // 触发常规搜索（支持 V0.3 BYOK 大模型查询裂变 + 多路并发拉取 30+ 实时 GitHub 仓库）
-  const handleSearch = async (queryText: string) => {
-    if (!queryText.trim()) return;
-    setIsSearching(true);
-    setStatusMessage('');
-    setRelationDesc('');
+  // 用于防止并发搜索 / 后台自动深挖之间的竞态条件与闭包过期
+  const searchRequestRef = useRef(0);
+  const isMountedRef = useRef(true);
+  const parsedRef = useRef<ParsedQuery | null>(parsed);
+  const candidatesRef = useRef<{ repo: Repository; analysis: EvidenceAnalysis }[]>(candidatesList);
 
-    const baseParsed = parseNaturalLanguageQuery(queryText);
-    const p = await LLMService.expandQueryWithLLM(queryText, baseParsed);
-    setParsed(p);
+  const runAutoDeepInspect = async (
+    reqId: number,
+    triaged: ResultGroups,
+    remoteKeySet: Set<string>
+  ) => {
+    const ranked = [
+      ...triaged['较完整方案'],
+      ...triaged['可组合模块'],
+      ...triaged['部分满足需求'],
+    ];
+    const uninspectedRemote = ranked
+      .filter(
+        item =>
+          remoteKeySet.has(item.repository.full_name.toLowerCase()) &&
+          !item.analysis.is_deep_inspected
+      )
+      .map(item => ({ repo: item.repository, analysis: item.analysis }));
 
-    const localCandidates = enrichSeedCandidates();
-    let remoteCandidates: { repo: Repository; analysis: EvidenceAnalysis }[] = [];
+    if (uninspectedRemote.length === 0) return;
 
-    if (p.generated_github_queries.length > 0) {
-      const targetQueries = p.generated_github_queries.slice(0, 2);
-      const batchLists = await Promise.all(
-        targetQueries.map(q => GitHubService.searchRemote(q, 16))
-      );
-      remoteCandidates = batchLists.flat();
-    }
+    const targets = uninspectedRemote.slice(0, 3);
+    if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+    setAutoInspectStatus('running');
+    setAutoInspectCount(targets.length);
 
-    const merged = [...localCandidates, ...remoteCandidates];
-    const uniqueMap = new Map<string, { repo: Repository; analysis: EvidenceAnalysis }>();
-    for (const c of merged) {
-      const key = c.repo.full_name.toLowerCase();
-      if (!uniqueMap.has(key)) {
-        uniqueMap.set(key, c);
+    try {
+      const inspectedTop = await GitHubService.batchInspectCandidates(targets, 3);
+      if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+
+      const merged = mergeInspectedCandidates(candidatesRef.current, inspectedTop);
+      candidatesRef.current = merged;
+      setCandidatesList(merged);
+      if (parsedRef.current) {
+        setResults(scoreAndTriage(merged, parsedRef.current));
+      }
+      setAutoInspectStatus('done');
+    } catch (err) {
+      console.warn('Auto deep-inspect failed:', err);
+      if (isMountedRef.current && reqId === searchRequestRef.current) {
+        setAutoInspectStatus('idle');
       }
     }
+  };
 
-    const uniqueCandidates = Array.from(uniqueMap.values());
-    const triaged = scoreAndTriage(uniqueCandidates, p);
+  const commitSearchResults = (
+    reqId: number,
+    parsedQuery: ParsedQuery,
+    uniqueCandidates: { repo: Repository; analysis: EvidenceAnalysis }[],
+    remoteKeySet: Set<string>
+  ) => {
+    if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+
+    const activeParsed = parsedRef.current ?? parsedQuery;
+    const triaged = scoreAndTriage(uniqueCandidates, activeParsed);
+    candidatesRef.current = uniqueCandidates;
     setCandidatesList(uniqueCandidates);
     setResults(triaged);
 
@@ -136,54 +262,110 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
     }
 
     setIsSearching(false);
+    void runAutoDeepInspect(reqId, triaged, remoteKeySet);
+  };
+
+  // 触发常规搜索（支持 V0.3 BYOK 大模型查询裂变 + 多路并发拉取 30+ 实时 GitHub 仓库）
+  const handleSearch = async (queryText: string) => {
+    if (!queryText.trim()) return;
+    const reqId = ++searchRequestRef.current;
+    setIsSearching(true);
+    setStatusMessage('');
+    setRelationDesc('');
+    setAutoInspectStatus('idle');
+    setAutoInspectCount(0);
+
+    try {
+      const baseParsed = parseNaturalLanguageQuery(queryText);
+      const p = await LLMService.expandQueryWithLLM(queryText, baseParsed);
+      if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+
+      parsedRef.current = p;
+      setInitialParsed(p);
+      setParsed(p);
+
+      const localCandidates = enrichSeedCandidates();
+      let remoteCandidates: { repo: Repository; analysis: EvidenceAnalysis }[] = [];
+
+      if (p.generated_github_queries.length > 0) {
+        const targetQueries = p.generated_github_queries.slice(0, 2);
+        const batchLists = await Promise.all(
+          targetQueries.map(q => GitHubService.searchRemote(q, 16))
+        );
+        if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+        remoteCandidates = batchLists.flat();
+      }
+
+      const uniqueCandidates = dedupeCandidates([...localCandidates, ...remoteCandidates]);
+      const localKeys = new Set(localCandidates.map(c => c.repo.full_name.toLowerCase()));
+      const remoteKeySet = new Set(
+        remoteCandidates
+          .map(c => c.repo.full_name.toLowerCase())
+          .filter(key => !localKeys.has(key))
+      );
+
+      commitSearchResults(reqId, p, uniqueCandidates, remoteKeySet);
+    } finally {
+      if (isMountedRef.current && reqId === searchRequestRef.current) {
+        setIsSearching(false);
+      }
+    }
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
     // 首次进入页面时自动向 GitHub 实时拉取候选，结合 33 个本地精选种子展示丰富结果
     handleSearch(sampleQueries[0]);
+    return () => {
+      isMountedRef.current = false;
+    };
   }, []);
 
   // 以仓找仓 (方向二)
   const handleRelationSearch = async (targetRepo: Repository, mode: 'alternative' | 'lightweight' | 'complementary') => {
+    const reqId = ++searchRequestRef.current;
     setIsSearching(true);
     setStatusMessage('');
-    const { queries, filterDesc } = buildRelationQueries(targetRepo, mode);
-    setRelationDesc(filterDesc);
+    setAutoInspectStatus('idle');
+    setAutoInspectCount(0);
 
-    const batchLists = await Promise.all(
-      queries.slice(0, 2).map(q => GitHubService.searchRemote(q, 15))
-    );
-    const remote = batchLists.flat();
-    const local = enrichSeedCandidates().filter(
-      s => s.repo.full_name.toLowerCase() !== targetRepo.full_name.toLowerCase()
-    );
+    try {
+      const { queries, filterDesc } = buildRelationQueries(targetRepo, mode);
+      setRelationDesc(filterDesc);
 
-    const merged = [...remote, ...local];
-    const uniqueMap = new Map<string, { repo: Repository; analysis: EvidenceAnalysis }>();
-    for (const c of merged) {
-      const key = c.repo.full_name.toLowerCase();
-      if (key !== targetRepo.full_name.toLowerCase() && !uniqueMap.has(key)) {
-        uniqueMap.set(key, c);
+      const batchLists = await Promise.all(
+        queries.slice(0, 2).map(q => GitHubService.searchRemote(q, 15))
+      );
+      if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+
+      const remote = batchLists.flat();
+      const local = enrichSeedCandidates().filter(
+        s => s.repo.full_name.toLowerCase() !== targetRepo.full_name.toLowerCase()
+      );
+
+      const uniqueCandidates = dedupeCandidates([...remote, ...local], targetRepo.full_name);
+
+      const p: ParsedQuery = {
+        original_query: filterDesc,
+        target: targetRepo.name,
+        required_capabilities: [targetRepo.name],
+        preferences: mode === 'lightweight' ? ['轻量简单'] : [],
+        environments: ['Windows'],
+        exclusions: [],
+        target_languages: targetRepo.language ? [targetRepo.language] : [],
+        generated_github_queries: queries,
+      };
+      parsedRef.current = p;
+      setInitialParsed(p);
+      setParsed(p);
+
+      const remoteKeySet = new Set(remote.map(c => c.repo.full_name.toLowerCase()));
+      commitSearchResults(reqId, p, uniqueCandidates, remoteKeySet);
+    } finally {
+      if (isMountedRef.current && reqId === searchRequestRef.current) {
+        setIsSearching(false);
       }
     }
-
-    const p: ParsedQuery = {
-      original_query: filterDesc,
-      target: targetRepo.name,
-      required_capabilities: [targetRepo.name],
-      preferences: mode === 'lightweight' ? ['轻量简单'] : [],
-      environments: ['Windows'],
-      exclusions: [],
-      target_languages: targetRepo.language ? [targetRepo.language] : [],
-      generated_github_queries: queries,
-    };
-    setParsed(p);
-
-    const uniqueCandidates = Array.from(uniqueMap.values());
-    const triaged = scoreAndTriage(uniqueCandidates, p);
-    setCandidatesList(uniqueCandidates);
-    setResults(triaged);
-    setIsSearching(false);
   };
 
   const handleUrlRelationSearch = () => {
@@ -220,40 +402,113 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
   // V0.3 深度取证前 N 项 (README + 依赖 + 目录树骨架 + Open Issues + 领域探针 + 环境画像碰撞)
   const handleDeepInspectTop = async () => {
     if (!results) return;
+    const reqId = searchRequestRef.current;
     const savedLimit = parseInt(localStorage.getItem('repo_radar_inspect_limit') || '4', 10);
     setIsDeepInspecting(true);
     setInspectProgress({ current: 0, total: savedLimit });
 
-    const currentCandidates = [...candidatesList];
-    const inspected = await GitHubService.batchInspectCandidates(currentCandidates, savedLimit, (cur, tot) => {
-      setInspectProgress({ current: cur, total: tot });
-    });
+    try {
+      const currentCandidates = [...candidatesRef.current];
+      const inspected = await GitHubService.batchInspectCandidates(currentCandidates, savedLimit, (cur, tot) => {
+        if (isMountedRef.current && reqId === searchRequestRef.current) {
+          setInspectProgress({ current: cur, total: tot });
+        }
+      });
 
-    setCandidatesList(inspected);
-    if (parsed) {
-      setResults(scoreAndTriage(inspected, parsed));
+      if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
+
+      candidatesRef.current = inspected;
+      setCandidatesList(inspected);
+      if (parsedRef.current) {
+        setResults(scoreAndTriage(inspected, parsedRef.current));
+      }
+      setStatusMessage(`已完成前 ${savedLimit} 项候选的 README、目录树骨架、Open Issues 踩坑及领域专属探针深挖！`);
+      setTimeout(() => setStatusMessage(''), 4000);
+    } finally {
+      if (isMountedRef.current) {
+        setIsDeepInspecting(false);
+        setInspectProgress(null);
+      }
     }
-    setIsDeepInspecting(false);
-    setInspectProgress(null);
-    setStatusMessage(`已完成前 ${savedLimit} 项候选的 README、目录树骨架、Open Issues 踩坑及领域专属探针深挖！`);
-    setTimeout(() => setStatusMessage(''), 4000);
   };
 
   // 单个仓库深度取证
   const handleDeepInspectSingle = async (repo: Repository) => {
+    const reqId = searchRequestRef.current;
     setStatusMessage(`正在并发拉取 ${repo.name} 的 README、依赖树、全仓目录结构及 Open Issues...`);
     const { repo: newRepo, analysis: newAnalysis } = await GitHubService.deepInspectRepo(repo);
+    if (!isMountedRef.current || reqId !== searchRequestRef.current) return;
 
-    const updated = candidatesList.map(c =>
+    const updated = candidatesRef.current.map(c =>
       c.repo.github_id === repo.github_id ? { repo: newRepo, analysis: newAnalysis } : c
     );
+    candidatesRef.current = updated;
     setCandidatesList(updated);
-    if (parsed) {
-      setResults(scoreAndTriage(updated, parsed));
+    if (parsedRef.current) {
+      setResults(scoreAndTriage(updated, parsedRef.current));
     }
     setStatusMessage(`已完成 ${repo.name} 的全维深水区探针取证！`);
     setTimeout(() => setStatusMessage(''), 3000);
   };
+
+  // 移除单条硬性约束并立即重算评分与分层
+  const handleRemoveConstraint = (
+    field: 'required_capabilities' | 'target_languages' | 'environments',
+    indexToRemove: number
+  ) => {
+    if (!parsed) return;
+    const updatedParsed: ParsedQuery = {
+      ...parsed,
+      [field]: parsed[field].filter((_, i) => i !== indexToRemove),
+    };
+    parsedRef.current = updatedParsed;
+    setParsed(updatedParsed);
+    setResults(scoreAndTriage(candidatesRef.current, updatedParsed));
+  };
+
+  // 恢复当前检索最初提取的约束条件
+  const handleResetConstraints = () => {
+    if (!initialParsed) return;
+    const restored: ParsedQuery = {
+      ...initialParsed,
+      required_capabilities: [...initialParsed.required_capabilities],
+      target_languages: [...initialParsed.target_languages],
+      environments: [...initialParsed.environments],
+    };
+    parsedRef.current = restored;
+    setParsed(restored);
+    setResults(scoreAndTriage(candidatesRef.current, restored));
+  };
+
+  const toggleFollowUp = (id: string) => {
+    setActiveFollowUps(prev => (prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]));
+  };
+
+  const constraintsModified = Boolean(
+    parsed &&
+      initialParsed &&
+      (parsed.required_capabilities.length !== initialParsed.required_capabilities.length ||
+        parsed.target_languages.length !== initialParsed.target_languages.length ||
+        parsed.environments.length !== initialParsed.environments.length)
+  );
+
+  const displayedResults = useMemo<ResultGroups | null>(() => {
+    if (!results) return null;
+    return {
+      '较完整方案': applyFollowUpFilters(results['较完整方案'], activeFollowUps),
+      '可组合模块': applyFollowUpFilters(results['可组合模块'], activeFollowUps),
+      '部分满足需求': applyFollowUpFilters(results['部分满足需求'], activeFollowUps),
+    };
+  }, [results, activeFollowUps]);
+
+  const totalRawCount = results
+    ? results['较完整方案'].length + results['可组合模块'].length + results['部分满足需求'].length
+    : 0;
+  const totalFilteredCount = displayedResults
+    ? displayedResults['较完整方案'].length +
+      displayedResults['可组合模块'].length +
+      displayedResults['部分满足需求'].length
+    : 0;
 
   const handleSaveAsSubscription = () => {
     if (!parsed) return;
@@ -418,97 +673,248 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
 
         {/* 结构化条件卡片 & 快捷操作栏 */}
         {parsed && (
-          <div className="pt-3 border-t border-slate-700/60 flex flex-col md:flex-row md:items-center justify-between gap-3 text-xs">
-            <div className="flex flex-wrap gap-2 items-center">
-              <span className="text-slate-400">提取硬性约束:</span>
-              {parsed.llm_enhanced && (
-                <span className="px-2 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300 flex items-center space-x-1">
-                  <BrainCircuit className="w-3 h-3" />
-                  <span>BYOK大模型裂变</span>
+          <div className="pt-3 border-t border-slate-700/60 space-y-3 text-xs">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-2 items-center">
+                <span className="text-slate-400">提取硬性约束:</span>
+                {parsed.llm_enhanced && (
+                  <span className="px-2 py-0.5 rounded bg-purple-500/20 border border-purple-500/40 text-purple-300 flex items-center space-x-1">
+                    <BrainCircuit className="w-3 h-3" />
+                    <span>BYOK大模型裂变</span>
+                  </span>
+                )}
+                <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-sky-400">
+                  目标: {parsed.target || '通用'}
                 </span>
-              )}
-              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-sky-400">
-                目标: {parsed.target || '通用'}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-emerald-400">
-                语言: {parsed.target_languages.join(', ') || '不限'}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-amber-400">
-                环境: {parsed.environments.join(', ') || '跨平台'}
-              </span>
-              {parsed.required_capabilities.map((c, i) => (
-                <span key={i} className="px-2 py-0.5 rounded bg-slate-900 border border-slate-800 text-purple-300">
-                  ⚡ {c}
-                </span>
-              ))}
+                {[
+                  ...(parsed.target_languages.length > 0
+                    ? parsed.target_languages.map((lang, idx) => ({
+                        key: `lang-${lang}-${idx}`,
+                        label: `语言: ${lang}`,
+                        field: 'target_languages' as const,
+                        index: idx,
+                        chipClass: 'bg-slate-900 border-slate-800 text-emerald-400',
+                        ariaLabel: `移除语言约束 ${lang}`,
+                      }))
+                    : [
+                        {
+                          key: 'lang-empty',
+                          label: '语言: 不限',
+                          chipClass: 'bg-slate-900/60 border-slate-800 text-slate-400',
+                        },
+                      ]),
+                  ...(parsed.environments.length > 0
+                    ? parsed.environments.map((env, idx) => ({
+                        key: `env-${env}-${idx}`,
+                        label: `环境: ${env}`,
+                        field: 'environments' as const,
+                        index: idx,
+                        chipClass: 'bg-slate-900 border-slate-800 text-amber-400',
+                        ariaLabel: `移除环境约束 ${env}`,
+                      }))
+                    : [
+                        {
+                          key: 'env-empty',
+                          label: '环境: 跨平台',
+                          chipClass: 'bg-slate-900/60 border-slate-800 text-slate-400',
+                        },
+                      ]),
+                  ...(parsed.required_capabilities.length > 0
+                    ? parsed.required_capabilities.map((cap, idx) => ({
+                        key: `cap-${cap}-${idx}`,
+                        label: `⚡ ${cap}`,
+                        field: 'required_capabilities' as const,
+                        index: idx,
+                        chipClass: 'bg-slate-900 border-slate-800 text-purple-300',
+                        ariaLabel: `移除能力约束 ${cap}`,
+                      }))
+                    : [
+                        {
+                          key: 'cap-empty',
+                          label: '能力: 自由词匹配',
+                          chipClass: 'bg-slate-900/60 border-slate-800 text-slate-400',
+                        },
+                      ]),
+                ].map(chip => (
+                  <span
+                    key={chip.key}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border ${chip.chipClass}`}
+                  >
+                    <span>{chip.label}</span>
+                    {'field' in chip && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveConstraint(chip.field, chip.index)}
+                        aria-label={chip.ariaLabel}
+                        title="点击移除此约束并立即重算"
+                        className="ml-0.5 opacity-70 hover:opacity-100 hover:text-rose-300 hover:bg-slate-800 rounded px-1 leading-none transition"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                ))}
+                {constraintsModified && (
+                  <button
+                    type="button"
+                    onClick={handleResetConstraints}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 transition"
+                    title="恢复初始提取的约束条件"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    <span>重置约束</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center space-x-2 shrink-0">
+                <button
+                  onClick={handleDeepInspectTop}
+                  disabled={isDeepInspecting}
+                  className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 transition disabled:opacity-50"
+                >
+                  <FileSearch className="w-3.5 h-3.5" />
+                  <span>
+                    {isDeepInspecting
+                      ? `深挖骨架与Issue中 (${inspectProgress?.current}/${inspectProgress?.total})...`
+                      : '🔬 一键深水区取证前 4 项 (目录树+Issue+领域探针)'}
+                  </span>
+                </button>
+
+                <button
+                  onClick={handleSaveAsSubscription}
+                  className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
+                  title="将当前检索词建立为持续监控订阅"
+                >
+                  <BellRing className="w-3.5 h-3.5 text-amber-400" />
+                  <span>存为订阅</span>
+                </button>
+              </div>
             </div>
 
-            <div className="flex items-center space-x-2 shrink-0">
-              <button
-                onClick={handleDeepInspectTop}
-                disabled={isDeepInspecting}
-                className="flex items-center space-x-1.5 px-3 py-1.5 rounded-lg bg-sky-500/10 hover:bg-sky-500/20 text-sky-400 border border-sky-500/30 transition disabled:opacity-50"
-              >
-                <FileSearch className="w-3.5 h-3.5" />
-                <span>
-                  {isDeepInspecting
-                    ? `深挖骨架与Issue中 (${inspectProgress?.current}/${inspectProgress?.total})...`
-                    : '🔬 一键深水区取证前 4 项 (目录树+Issue+领域探针)'}
-                </span>
-              </button>
+            {/* V0.3.1 一键追问 / 条件收窄交互栏 */}
+            <div className="pt-2.5 border-t border-slate-700/40 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-slate-400">💬 一键追问 / 条件收窄:</span>
+                {FOLLOW_UP_OPTIONS.map(opt => {
+                  const isActive = activeFollowUps.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => toggleFollowUp(opt.id)}
+                      aria-pressed={isActive}
+                      title={opt.title}
+                      className={`px-2.5 py-1 rounded-full border font-medium transition ${
+                        isActive
+                          ? 'bg-sky-500/20 border-sky-400/60 text-sky-300 shadow-sm shadow-sky-500/10'
+                          : 'bg-slate-900/80 border-slate-700/80 text-slate-300 hover:border-slate-600 hover:bg-slate-800'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+                {activeFollowUps.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setActiveFollowUps([])}
+                    className="px-2 py-1 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
+                  >
+                    清空追问 ({activeFollowUps.length})
+                  </button>
+                )}
+              </div>
 
-              <button
-                onClick={handleSaveAsSubscription}
-                className="flex items-center space-x-1 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition"
-                title="将当前检索词建立为持续监控订阅"
-              >
-                <BellRing className="w-3.5 h-3.5 text-amber-400" />
-                <span>存为订阅</span>
-              </button>
+              {activeFollowUps.length > 0 && results && (
+                <span className="text-sky-300/90 text-[11px]">
+                  已收窄至 {totalFilteredCount} / {totalRawCount} 项候选
+                </span>
+              )}
             </div>
           </div>
         )}
       </div>
 
       {/* 三层分组结果列表 */}
-      {results && (
+      {results && displayedResults && (
         <div className="space-y-4">
-          <div className="flex border-b border-slate-800">
-            {(['较完整方案', '可组合模块', '部分满足需求'] as const).map(group => {
-              const count = results[group].length;
-              const isActive = activeResultGroup === group;
-              return (
-                <button
-                  key={group}
-                  onClick={() => setActiveResultGroup(group)}
-                  className={`py-3 px-5 text-sm font-semibold border-b-2 flex items-center space-x-2 transition ${
-                    isActive
-                      ? 'border-sky-500 text-sky-400 bg-sky-500/5'
-                      : 'border-transparent text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <span>
-                    {group === '较完整方案' ? '🌟' : group === '可组合模块' ? '🧩' : '🔍'} {group}
-                  </span>
-                  <span
-                    className={`text-xs px-2 py-0.5 rounded-full ${
-                      isActive ? 'bg-sky-500/20 text-sky-300' : 'bg-slate-800 text-slate-400'
+          <div className="flex flex-wrap items-center justify-between border-b border-slate-800 gap-2">
+            <div className="flex">
+              {(['较完整方案', '可组合模块', '部分满足需求'] as const).map(group => {
+                const count = displayedResults[group].length;
+                const rawCount = results[group].length;
+                const isActive = activeResultGroup === group;
+                return (
+                  <button
+                    key={group}
+                    onClick={() => setActiveResultGroup(group)}
+                    className={`py-3 px-5 text-sm font-semibold border-b-2 flex items-center space-x-2 transition ${
+                      isActive
+                        ? 'border-sky-500 text-sky-400 bg-sky-500/5'
+                        : 'border-transparent text-slate-400 hover:text-slate-200'
                     }`}
                   >
-                    {count}
-                  </span>
-                </button>
-              );
-            })}
+                    <span>
+                      {group === '较完整方案' ? '🌟' : group === '可组合模块' ? '🧩' : '🔍'} {group}
+                    </span>
+                    <span
+                      className={`text-xs px-2 py-0.5 rounded-full ${
+                        isActive ? 'bg-sky-500/20 text-sky-300' : 'bg-slate-800 text-slate-400'
+                      }`}
+                    >
+                      {activeFollowUps.length > 0 && count !== rawCount ? `${count}/${rawCount}` : count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {autoInspectStatus !== 'idle' && (
+              <div
+                className={`mb-1 sm:mb-0 px-2.5 py-1 rounded-full text-[11px] border flex items-center space-x-1.5 ${
+                  autoInspectStatus === 'running'
+                    ? 'bg-sky-500/10 border-sky-500/30 text-sky-300'
+                    : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                }`}
+              >
+                {autoInspectStatus === 'running' ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    <span>正在后台静默深挖 Top {autoInspectCount} 远程候选...</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3 h-3" />
+                    <span>后台已完成 Top {autoInspectCount} 候选静默深挖</span>
+                  </>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 gap-4">
-            {results[activeResultGroup].length === 0 ? (
-              <div className="p-12 text-center bg-slate-800/30 border border-slate-800 rounded-2xl text-slate-400">
-                此分层暂无匹配项。建议查看其他分层或调整需求。
+            {displayedResults[activeResultGroup].length === 0 ? (
+              <div className="p-12 text-center bg-slate-800/30 border border-slate-800 rounded-2xl text-slate-400 space-y-3">
+                {activeFollowUps.length > 0 && results[activeResultGroup].length > 0 ? (
+                  <>
+                    <p>
+                      此分层在当前追问收窄条件下暂无匹配项（原有 {results[activeResultGroup].length} 项候选）。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setActiveFollowUps([])}
+                      className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-medium transition"
+                    >
+                      清除追问筛选条件
+                    </button>
+                  </>
+                ) : (
+                  <p>此分层暂无匹配项。建议查看其他分层或调整需求。</p>
+                )}
               </div>
             ) : (
-              results[activeResultGroup].map((item, idx) => {
+              displayedResults[activeResultGroup].map(item => {
                 const r = item.repository;
                 const a = item.analysis;
                 const isCompared = compareList.some(c => c.repo.github_id === r.github_id);
@@ -516,7 +922,7 @@ export const SearchTab: React.FC<SearchTabProps> = ({ onAddToCompare, compareLis
 
                 return (
                   <div
-                    key={idx}
+                    key={r.full_name}
                     className="p-5 bg-slate-800/50 hover:bg-slate-800/80 border border-slate-700/70 hover:border-sky-500/50 rounded-2xl transition shadow-lg space-y-3.5"
                   >
                     <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">

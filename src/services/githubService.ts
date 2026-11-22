@@ -68,7 +68,7 @@ export class GitHubService {
 
         const analysis: EvidenceAnalysis = {
           repo_github_id: repo.github_id,
-          chinese_purpose: repo.description || `${repo.name} 开源项目`,
+          chinese_purpose: EvidenceExtractor.synthesizeChinesePurpose(repo, domainProbe),
           scenarios: [`适用于 ${repo.language} 技术研发与实验`],
           satisfied_conditions: [`命中检索需求`],
           unsatisfied_conditions: [],
@@ -213,11 +213,12 @@ export class GitHubService {
     const userProfile = StorageService.getUserEnvProfile();
 
     if (!readmeText) {
+      const domainProbe = EvidenceExtractor.probeDomainVertical(repo, repo.description, depText, filePaths);
       return {
         repo,
         analysis: {
           repo_github_id: repo.github_id,
-          chinese_purpose: repo.description || `${repo.name} 开源项目`,
+          chinese_purpose: EvidenceExtractor.synthesizeChinesePurpose(repo, domainProbe),
           scenarios: [`适用于 ${repo.language} 通用场景`],
           satisfied_conditions: ['基础元数据已索引'],
           unsatisfied_conditions: [],
@@ -231,6 +232,7 @@ export class GitHubService {
           is_deep_inspected: false,
           tree_insight: filePaths.length > 0 ? EvidenceExtractor.analyzeRepoTree(filePaths) : undefined,
           issue_pain_points: issues.length > 0 ? EvidenceExtractor.analyzeIssues(issues) : undefined,
+          domain_probe: domainProbe,
         },
       };
     }
